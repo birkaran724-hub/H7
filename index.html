@@ -1,0 +1,196 @@
+cat > /mnt/user-data/outputs/hand-laser.html << 'HTMLEOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Hand Laser FX</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#000;overflow:hidden}
+  #canvas{position:fixed;top:0;left:0;width:100vw;height:100vh;z-index:1}
+  #hud{position:fixed;top:8px;left:8px;z-index:2;font-family:monospace;display:flex;flex-direction:column;gap:4px}
+  .s{background:rgba(0,0,0,0.8);border:1px solid #0f0;color:#0f0;font-size:11px;padding:4px 8px}
+  #overlay{position:fixed;inset:0;background:#000;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:#fff;font-size:15px;font-family:monospace;text-align:center;padding:20px}
+  #startBtn{padding:16px 44px;background:#ff0000;border:none;color:#fff;font-size:20px;font-family:monospace;cursor:pointer;border-radius:8px;font-weight:bold}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <div class="s" id="s1">-</div>
+  <div class="s" id="s2">-</div>
+  <div class="s" id="s3">-</div>
+  <div class="s" id="s4">-</div>
+</div>
+<div id="overlay">
+  <div id="msg">Tap START</div>
+  <button id="startBtn" onclick="go()">START</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection@2.0.1/dist/hand-pose-detection.min.js"></script>
+<script>
+const canvas=document.getElementById('canvas');
+const ctx=canvas.getContext('2d');
+const s1=document.getElementById('s1');
+const s2=document.getElementById('s2');
+const s3=document.getElementById('s3');
+const s4=document.getElementById('s4');
+
+const video=document.createElement('video');
+video.autoplay=true;video.muted=true;video.playsInline=true;
+
+let det=null,running=false,fc=0,lt=performance.now();
+
+const COLORS=['#ff00ff','#00ffff','#ffff00','#ff4444','#00ff88','#ff8800','#cc88ff','#ffffff'];
+const TIPS=[4,8,12,16,20];
+
+function resize(){canvas.width=window.innerWidth;canvas.height=window.innerHeight;}
+window.addEventListener('resize',resize);resize();
+
+// Get draw area (object-fit:cover equivalent)
+function getDrawArea(){
+  const cw=canvas.width,ch=canvas.height;
+  const vw=video.videoWidth||640,vh=video.videoHeight||480;
+  const vr=vw/vh,cr=cw/ch;
+  let dw,dh,dx,dy;
+  if(vr>cr){dh=ch;dw=ch*vr;dx=(cw-dw)/2;dy=0;}
+  else{dw=cw;dh=cw/vr;dx=0;dy=(ch-dh)/2;}
+  return{dw,dh,dx,dy,vw,vh};
+}
+
+async function loop(){
+  if(!running)return;
+  resize();
+  const cw=canvas.width,ch=canvas.height;
+  const{dw,dh,dx,dy,vw,vh}=getDrawArea();
+
+  // Draw mirrored video
+  if(video.readyState>=2){
+    ctx.save();
+    ctx.translate(cw,0);ctx.scale(-1,1);
+    ctx.drawImage(video,cw-dx-dw,dy,dw,dh);
+    ctx.restore();
+  }
+
+  let hands=[];
+  if(video.readyState>=2&&det){
+    try{hands=await det.estimateHands(video,{flipHorizontal:false});}catch(e){}
+  }
+
+  s1.textContent='Hands:'+hands.length+' vid:'+vw+'x'+vh;
+
+  if(hands.length>0){
+    const h=hands[0];
+    const kp=h.keypoints;
+    const k3=h.keypoints3D;
+
+    // Log ALL available data to find valid coords
+    const w=kp[0];
+    const w3=k3?k3[0]:null;
+    s2.textContent='kp[0]: x='+w.x+' y='+w.y;
+    s3.textContent='k3[0]: x='+(w3?w3.x.toFixed(4):'n/a')+' y='+(w3?w3.y.toFixed(4):'n/a');
+
+    // Try every possible coordinate source
+    // keypoints x,y are null on iOS but score is valid
+    // keypoints3D x,y,z are in meters relative to wrist
+    // The ACTUAL pixel coords might be in a different property
+
+    // Check if kp has valid pixel coords
+    let usePixel = (w.x!==null && w.x!==undefined && !isNaN(w.x) && w.x>1);
+    // Check if k3 has normalized coords (should be roughly -0.5 to 0.5)
+    let use3D = (w3 && w3.x!==null && !isNaN(w3.x));
+
+    s4.textContent='usePixel='+usePixel+' use3D='+use3D;
+
+    function toCanvas(kpItem, k3Item){
+      let nx,ny;
+      if(usePixel){
+        // pixel coords — divide by video size
+        nx=kpItem.x/vw;
+        ny=kpItem.y/vh;
+      } else if(use3D){
+        // 3D coords are roughly -0.1 to 0.1 meters, centered on wrist
+        // We need to use the wrist as anchor and offset
+        // Actually MediaPipe keypoints3D in tfjs are normalized -1..1
+        nx=(k3Item.x+1)/2;
+        ny=(k3Item.y+1)/2;
+      } else {
+        return null;
+      }
+      // mirror x for selfie
+      return{x:dx+(1-nx)*dw, y:dy+ny*dh};
+    }
+
+    // Draw all 21 keypoints as circles first to verify positions
+    for(let i=0;i<21;i++){
+      const p=toCanvas(kp[i], k3?k3[i]:null);
+      if(!p)continue;
+      ctx.beginPath();
+      ctx.arc(p.x,p.y,10,0,Math.PI*2);
+      ctx.fillStyle=i===0?'#ffffff':COLORS[i%8];
+      ctx.shadowColor=COLORS[i%8];
+      ctx.shadowBlur=15;
+      ctx.fill();
+      ctx.shadowBlur=0;
+    }
+
+    // Draw laser lines
+    const pts=[];
+    for(let i=0;i<21;i++){
+      pts.push(toCanvas(kp[i],k3?k3[i]:null));
+    }
+    const wrist=pts[0];
+    if(wrist){
+      TIPS.forEach((ti,i)=>{
+        const t=pts[ti];
+        if(!t)return;
+        ctx.beginPath();ctx.moveTo(wrist.x,wrist.y);ctx.lineTo(t.x,t.y);
+        ctx.strokeStyle=COLORS[i];ctx.lineWidth=5;
+        ctx.shadowColor=COLORS[i];ctx.shadowBlur=20;ctx.lineCap='round';
+        ctx.globalAlpha=1;ctx.stroke();
+        ctx.shadowBlur=0;
+      });
+    }
+  }
+
+  fc++;
+  const now=performance.now();
+  if(now-lt>800){
+    const fps=Math.round(fc/((now-lt)/1000));
+    fc=0;lt=now;
+    if(hands.length===0) s2.textContent='FPS:'+fps+' — show hand';
+  }
+  requestAnimationFrame(loop);
+}
+
+async function go(){
+  const msg=document.getElementById('msg');
+  document.getElementById('startBtn').style.display='none';
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'user',width:{ideal:640},height:{ideal:480}}
+    });
+    video.srcObject=stream;
+    await new Promise(r=>{video.onloadedmetadata=r;});
+    video.play();
+    msg.textContent='Loading model...';
+    det=await handPoseDetection.createDetector(
+      handPoseDetection.SupportedModels.MediaPipeHands,
+      {runtime:'tfjs',modelType:'lite',maxHands:2}
+    );
+    document.getElementById('overlay').style.display='none';
+    running=true;loop();
+  }catch(e){
+    msg.textContent='ERROR: '+e.message;
+    msg.style.color='#f00';
+    document.getElementById('startBtn').style.display='block';
+    document.getElementById('startBtn').textContent='RETRY';
+  }
+}
+</script>
+</body>
+</html>
+HTMLEOF
+echo "done"
